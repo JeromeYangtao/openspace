@@ -1,3 +1,4 @@
+import { claudeModelCatalog } from './model-catalog.js';
 import { DEFAULT_RUNTIME_MODELS } from '@openspace/shared';
 import type {
   CanUseTool,
@@ -73,7 +74,7 @@ export class ClaudeAdapter implements CLIAdapter {
     return [];
   }
   async getSupportedModels() {
-    return [DEFAULT_RUNTIME_MODELS.claude!, 'sonnet', 'opus', 'haiku'];
+    return claudeModelCatalog.getModels();
   }
 
   async runDirect(params: BuildCommandParams, options: RunnerOptions = {}): Promise<RunnerResult> {

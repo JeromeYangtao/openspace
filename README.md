@@ -242,7 +242,7 @@ Goal 在专属线程里执行，未完成自动继续，完成候选经过单独
 
 1. 运行 `pnpm install`，保留 optional dependencies（SDK 自带平台对应的 Claude 执行文件）。
 2. 使用运行 OpenSpace 服务的同一个系统用户登录 `claude`，然后重启 OpenSpace。服务需要使用同一用户的 HOME 和 Claude 配置目录；无需配置 API Key。
-3. 创建 Agent，选择 **Claude Agent**，默认模型为 `claude-opus-5-5`（Opus 5.5）；也可选择 `sonnet`、`opus` 或 `haiku` 别名。具体可用性由账号决定。
+3. 创建 Agent，选择 **Claude Agent**，默认模型为 `claude-opus-5-5`（Opus 5.5）；模型列表通过 SDK 动态获取，包含运行时返回的别名和具体模型 ID（包括可用的 Fable）。列表使用 OpenSpace 服务进程的 Claude 登录和配置，不读取单个 Agent 的环境变量；具体可用性由账号决定。成功结果缓存 5 分钟；查询最多等待 15 秒，失败时使用上次成功列表或内置备用列表，30 秒后允许重试。查询只初始化运行时，不发送对话请求。
 4. 在频道中 @Agent。工具权限和用户提问使用已有审批/输入卡片，停止按钮会取消运行并清理待处理请求。
 
 支持流式文本、思考、工具调用结果，以及按项目、Agent、频道隔离的持久会话。只发送本次消息，恢复时不重复注入历史。会话记录由 SDK 保存在本机，OpenSpace 数据库保存会话 ID；删除 SDK 的会话文件会导致恢复失败并显示错误。

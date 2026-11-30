@@ -271,7 +271,9 @@ export const startAgent = (id: string) =>
 export const stopAgent = (id: string) =>
   request<{ ok: boolean }>(`/api/agents/${id}/stop`, { method: 'POST' });
 export const restartAgent = (id: string) =>
-  request<{ ok: boolean }>(`/api/agents/${id}/restart`, { method: 'POST' });
+  request<{ ok: boolean; aborted: number; sessions_cleared: number }>(`/api/agents/${id}/restart`, {
+    method: 'POST',
+  });
 export const compactAgentSession = (id: string, channelId: string) =>
   request<{ ok: boolean; threadId: string; duration_ms: number }>(`/api/agents/${id}/compact`, {
     method: 'POST',

@@ -1095,6 +1095,18 @@ export const agentRunJobRepo = {
     return result.changes;
   },
 
+  cancelForAgent(db: Database, agentId: string, errorMsg: string): number {
+    const ts = now();
+    const result = db
+      .prepare(
+        `UPDATE agent_run_jobs
+         SET status = 'cancelled', ended_at = ?, error_msg = ?
+         WHERE agent_id = ? AND status IN ('queued','running')`,
+      )
+      .run(ts, errorMsg, agentId);
+    return result.changes;
+  },
+
   cancelForAgentInChannel(
     db: Database,
     agentId: string,
@@ -1163,6 +1175,11 @@ export const runtimeSessionRepo = {
        ON CONFLICT(runtime, agent_id, channel_id)
        DO UPDATE SET session_id = excluded.session_id, updated_at = excluded.updated_at`,
     ).run(input.runtime, input.agent_id, input.channel_id, input.session_id, ts, ts);
+  },
+
+  /** 删除 agent 在所有 channel 的会话，下一条消息会开新会话。返回删除条数。 */
+  deleteForAgent(db: Database, agentId: string): number {
+    return db.prepare('DELETE FROM runtime_sessions WHERE agent_id = ?').run(agentId).changes;
   },
 };
 

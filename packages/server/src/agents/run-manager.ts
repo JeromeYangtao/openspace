@@ -101,6 +101,17 @@ export function abortAgentRunsInChannel(
   return count;
 }
 
+/** 中止某 agent 在所有 channel 的活跃 run，并取消排队中的任务。 */
+export function abortAgentRunsForAgent(db: Database, agentId: string, reason: string): number {
+  let count = 0;
+  for (const run of agentRunRepo.listActiveForAgent(db, agentId)) {
+    if (!abortAgentRun(db, run.id)) agentRunRepo.stop(db, run.id, reason);
+    count += 1;
+  }
+  count += agentRunJobRepo.cancelForAgent(db, agentId, reason);
+  return count;
+}
+
 /**
  * 中止某 channel 内所有活跃 agent_runs。
  *

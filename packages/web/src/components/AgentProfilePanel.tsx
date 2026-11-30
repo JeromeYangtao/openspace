@@ -74,7 +74,20 @@ export function AgentProfilePanel({ agent }: Props) {
   const actionHandlers = {
     start: () => startAgent(agent.id),
     stop: () => stopAgent(agent.id),
-    restart: () => restartAgent(agent.id),
+    restart: async () => {
+      if (
+        !confirm(
+          `Restart "${agent.name}"? Running tasks will be stopped and the next message starts a new session.`,
+        )
+      )
+        return;
+      try {
+        const r = await restartAgent(agent.id);
+        alert(`Restarted: stopped ${r.aborted} task(s), cleared ${r.sessions_cleared} session(s).`);
+      } catch (e) {
+        alert(`Restart failed: ${e instanceof Error ? e.message : String(e)}`);
+      }
+    },
     delete: async () => {
       if (!confirm(`Delete agent "${agent.name}"? This cannot be undone.`)) return;
       await deleteAgent(agent.id);

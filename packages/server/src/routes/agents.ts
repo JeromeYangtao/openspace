@@ -13,7 +13,7 @@ import { projectsService } from '../config/projects-service.js';
 import { dbForProjectId, dbForResource, forEachProjectDb } from './_helpers.js';
 import { canAccessChannel } from '../auth/channel-access.js';
 import { getUserFromRequest } from '../auth/session.js';
-import { abortAgentRunsForAgent, abortSingleAgentRun } from '../agents/run-manager.js';
+import { abortAgentRunsInChannel, abortSingleAgentRun } from '../agents/run-manager.js';
 import { compactCodexThread } from '../agents/codex/codex-app-server-adapter.js';
 import { readCodexSessionContextUsage } from '../agents/codex/codex-session-log.js';
 
@@ -184,17 +184,27 @@ export async function agentRoutes(app: FastifyInstance): Promise<void> {
     return { ok: true };
   });
 
-  // 重启：中止该 agent 正在运行和排队的任务，清掉所有 channel 的会话，下一条消息开新会话。
-  // Goal 的会话（goal_runtime_sessions）不受影响。
+  // 重启：中止该 agent 在当前 channel 正在运行和排队的任务，清掉它在这个 channel 的会话，
+  // 下一条消息开新会话。其他 channel 和 Goal 的会话不受影响。
   app.post('/api/agents/:id/restart', async (req, reply) => {
     const { id } = req.params as { id: string };
+    const channelId = (req.body as { channel_id?: string } | undefined)?.channel_id;
+    if (!channelId) {
+      reply.code(400);
+      return { error: 'channel_id is required' };
+    }
     const ctx = dbForResource('agents', id);
     if (!ctx) {
       reply.code(404);
       return { error: 'agent not found' };
     }
-    const aborted = abortAgentRunsForAgent(ctx.db, id, 'stopped: agent restarted');
-    const sessionsCleared = runtimeSessionRepo.deleteForAgent(ctx.db, id);
+    const user = getUserFromRequest(req);
+    if (!user || !canAccessChannel(ctx.db, channelId, user)) {
+      reply.code(403);
+      return { error: 'forbidden' };
+    }
+    const aborted = abortAgentRunsInChannel(ctx.db, id, channelId, 'stopped: agent restarted');
+    const sessionsCleared = runtimeSessionRepo.deleteForAgentInChannel(ctx.db, id, channelId);
     return { ok: true, aborted, sessions_cleared: sessionsCleared };
   });
 

@@ -253,12 +253,21 @@ function AgentActivityPanel({ rows, isStreaming }: { rows: ActivityRow[]; isStre
   const toolCount = rows.filter((r) => r.kind === 'tool').length;
   const hasApproval = rows.some((r) => r.kind === 'approval');
   const hasThinking = thinking.trim().length > 0;
-  const statusLabel = hasApproval ? 'Approval required' : isStreaming ? 'Thinking' : 'Execution';
+  const current = isStreaming ? currentActivity(rows) : undefined;
+  const statusLabel = hasApproval
+    ? 'Approval required'
+    : isStreaming
+      ? current?.kind === 'thinking'
+        ? 'Thinking'
+        : current?.kind === 'text'
+          ? 'Writing'
+          : 'Working'
+      : 'Execution';
   const summary = hasApproval
     ? 'Review and choose an action'
     : isStreaming
-      ? hasThinking
-        ? previewThinkingTail(thinking)
+      ? current
+        ? previewTail(current.text)
         : 'Preparing response'
       : (last?.text ?? 'Completed');
 
@@ -301,7 +310,11 @@ function AgentActivityPanel({ rows, isStreaming }: { rows: ActivityRow[]; isStre
                   className="px-3 py-1.5 flex gap-2 font-mono text-[11px]"
                 >
                   <span className={cn('shrink-0 font-bold', rowTone(row.kind))}>{row.label}</span>
-                  <span className="min-w-0 break-words">{row.text}</span>
+                  <span className="min-w-0 break-words">
+                    {row.kind === 'text' && row.text.length > 180
+                      ? `${row.text.slice(0, 180)}…`
+                      : row.text}
+                  </span>
                 </div>
               ))}
           </div>
@@ -311,10 +324,24 @@ function AgentActivityPanel({ rows, isStreaming }: { rows: ActivityRow[]; isStre
   );
 }
 
-function previewThinkingTail(text: string): string {
+function previewTail(text: string): string {
   const compact = text.replace(/\s+/g, ' ').trim();
-  if (!compact) return 'Working through the problem';
   return compact.length > 120 ? `...${compact.slice(-120)}` : compact;
+}
+
+/**
+ * The step a running agent is on, for the collapsed panel header. Tool results and
+ * empty thinking (models often omit thinking text) are skipped so the header keeps
+ * showing the last tool call instead of a stale or blank line.
+ */
+function currentActivity(rows: ActivityRow[]): ActivityRow | undefined {
+  for (let i = rows.length - 1; i >= 0; i--) {
+    const row = rows[i]!;
+    if (row.kind === 'tool' && row.label !== 'tool') continue;
+    if (row.kind === 'run' || row.kind === 'session' || row.kind === 'approval') continue;
+    if (row.text.trim()) return row;
+  }
+  return undefined;
 }
 
 type ActivityRow = {
@@ -327,7 +354,9 @@ type ActivityRow = {
 
 function compactActivityEvents(events: AgentActivityPayload[]): ActivityRow[] {
   const rows: ActivityRow[] = [];
+  let openText: ActivityRow | undefined;
   for (const event of events) {
+    if (event.type !== 'text.delta') openText = undefined;
     switch (event.type) {
       case 'run.status':
         rows.push({
@@ -362,9 +391,13 @@ function compactActivityEvents(events: AgentActivityPayload[]): ActivityRow[] {
           text: [event.summary, event.detail].filter(Boolean).join('\n'),
         });
         break;
-      case 'text.delta':
-        rows.push({ kind: 'text', label: 'text', text: event.text.slice(0, 180) });
+      case 'text.delta': {
+        // One row per text segment; per-token rows would push tool calls out of view.
+        const prev = rows[rows.length - 1];
+        if (prev && prev === openText) prev.text += event.text;
+        else rows.push((openText = { kind: 'text', label: 'text', text: event.text }));
         break;
+      }
       case 'text.completed':
         rows.push({ kind: 'text', label: 'text', text: 'response completed' });
         break;

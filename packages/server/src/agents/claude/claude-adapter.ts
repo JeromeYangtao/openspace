@@ -281,9 +281,11 @@ export class ClaudeAdapter implements CLIAdapter {
         ...(effort && ['low', 'medium', 'high', 'xhigh', 'max'].includes(effort)
           ? { effort: effort as Options['effort'] }
           : {}),
-        ...(params.thinking != null
-          ? { thinking: { type: params.thinking ? ('adaptive' as const) : ('disabled' as const) } }
-          : {}),
+        // Recent models omit thinking text unless asked; summaries keep progress visible.
+        thinking:
+          params.thinking === false
+            ? { type: 'disabled' }
+            : { type: 'adaptive', display: 'summarized' },
       };
       if (params.context)
         emit({
@@ -367,14 +369,18 @@ export class ClaudeAdapter implements CLIAdapter {
 
 /** Per-run state: never share streamed block IDs across agents or channels. */
 export class ClaudeEventMapper {
-  private streamed = new Set<string>();
+  /** Top-level message IDs delivered through stream deltas; their full frames are not replayed. */
+  private streamedMessages = new Set<string>();
   private messageId = '';
+  private textKey = '';
+  /** All top-level reply text so far, including narration between tool calls. */
+  private text = '';
+  private turnStart = 0;
+  private permissionMode = '';
   private tools = new Map<string, string>();
   private sessionId = '';
   /** Live background tasks, excluding ambient watchers that need not finish. */
   private backgroundTasks = new Map<string, string>();
-  /** Final text of every completed turn; follow-up turns append instead of replacing. */
-  private completedText = '';
   private durationMs = 0;
   private usage = { input_tokens: 0, output_tokens: 0, cached_input_tokens: 0 };
   private turns = 0;
@@ -395,7 +401,21 @@ export class ClaudeEventMapper {
       usage: { ...this.usage },
     });
   }
+  /** Separate text blocks with a blank line so narration does not run into the reply. */
+  private emitText(text: string, key: string): void {
+    if (!text) return;
+    if (key !== this.textKey && this.text.trim()) text = `\n\n${text.replace(/^\n+/, '')}`;
+    this.textKey = key;
+    this.text += text;
+    this.emit({ type: 'text.delta', text, item_id: key });
+  }
+  private progress(summary: string, detail?: string, item_id?: string): void {
+    this.emit({ type: 'progress.updated', source: 'claude', summary, detail, item_id });
+  }
   private emitPermissionMode(mode: string): void {
+    // Status messages repeat the mode; only changes are progress.
+    if (mode === this.permissionMode) return;
+    this.permissionMode = mode;
     this.emit({
       type: 'progress.updated',
       source: 'claude',
@@ -420,8 +440,11 @@ export class ClaudeEventMapper {
         meta: { model: msg.model, permissionMode: msg.permissionMode },
       });
       if (msg.permissionMode) this.emitPermissionMode(msg.permissionMode);
-    } else if (msg.type === 'system' && msg.subtype === 'status' && msg.permissionMode) {
-      this.emitPermissionMode(msg.permissionMode);
+    } else if (msg.type === 'system' && msg.subtype === 'status') {
+      if (msg.permissionMode) this.emitPermissionMode(msg.permissionMode);
+      if (msg.status === 'compacting') this.progress('Compacting context');
+      if (msg.compact_result === 'failed')
+        this.progress('Context compaction failed', msg.compact_error);
     } else if (msg.type === 'system' && msg.subtype === 'background_tasks_changed') {
       // Level signal with replace semantics; never pair task_started/notification edges.
       this.backgroundTasks = new Map(
@@ -444,20 +467,44 @@ export class ClaudeEventMapper {
           detail: msg.output_file || undefined,
           item_id: msg.task_id,
         });
+    } else if (msg.type === 'system' && msg.subtype === 'api_retry') {
+      this.progress(
+        `API retry ${msg.attempt}/${msg.max_retries}: ${msg.error}${
+          msg.error_status ? ` (${msg.error_status})` : ''
+        }, next attempt in ${Math.round(msg.retry_delay_ms / 1000)}s`,
+      );
+    } else if (msg.type === 'system' && msg.subtype === 'compact_boundary') {
+      const { pre_tokens, post_tokens } = msg.compact_metadata;
+      this.progress(
+        `Context compacted: ${pre_tokens}${post_tokens != null ? ` → ${post_tokens}` : ''} tokens`,
+      );
+    } else if (msg.type === 'system' && msg.subtype === 'task_progress') {
+      this.progress(
+        `Subagent ${msg.description}: ${msg.usage.tool_uses} tool call(s)${
+          msg.last_tool_name ? `, last ${msg.last_tool_name}` : ''
+        }`,
+        msg.summary,
+        msg.task_id,
+      );
+    } else if (msg.type === 'system' && msg.subtype === 'permission_denied') {
+      this.progress(`Permission denied: ${msg.tool_name}`, msg.decision_reason ?? msg.message);
     } else if (msg.type === 'stream_event' && !msg.parent_tool_use_id) {
       const event = msg.event;
-      if (event.type === 'message_start') this.messageId = event.message.id;
+      if (event.type === 'message_start') {
+        this.messageId = event.message.id;
+        this.streamedMessages.add(event.message.id);
+      }
       if (event.type === 'content_block_delta') {
         const key = `${this.messageId}:${event.index}`;
-        if (event.delta.type === 'text_delta') {
-          this.streamed.add(key);
-          this.emit({ type: 'text.delta', text: event.delta.text, item_id: key });
-        } else if (event.delta.type === 'thinking_delta') {
-          this.streamed.add(key);
+        if (event.delta.type === 'text_delta') this.emitText(event.delta.text, key);
+        else if (event.delta.type === 'thinking_delta')
           this.emit({ type: 'thinking.delta', text: event.delta.thinking, item_id: key });
-        }
       }
     } else if (msg.type === 'assistant') {
+      if (msg.error && !msg.parent_tool_use_id) this.progress(`Claude API error: ${msg.error}`);
+      // Streamed frames usually hold one block each, so their array index is not the stream
+      // index; dedupe by message instead. Unstreamed messages (non-streaming fallback) replay.
+      const replay = !msg.parent_tool_use_id && !this.streamedMessages.has(msg.message.id);
       msg.message.content.forEach((block, i) => {
         const key = `${msg.message.id}:${i}`;
         if (block.type === 'tool_use') {
@@ -469,12 +516,10 @@ export class ClaudeEventMapper {
               args: block.input as Record<string, unknown>,
             });
           this.tools.set(block.id, block.name);
-        } else if (!msg.parent_tool_use_id && !this.streamed.has(key)) {
-          if (block.type === 'text')
-            this.emit({ type: 'text.delta', text: block.text, item_id: key });
-          if (block.type === 'thinking')
+        } else if (replay) {
+          if (block.type === 'text') this.emitText(block.text, key);
+          if (block.type === 'thinking' && block.thinking)
             this.emit({ type: 'thinking.delta', text: block.thinking, item_id: key });
-          this.streamed.add(key);
         }
       });
     } else if (msg.type === 'user' && Array.isArray(msg.message.content)) {
@@ -496,8 +541,12 @@ export class ClaudeEventMapper {
         this.usage.input_tokens += msg.usage.input_tokens;
         this.usage.output_tokens += msg.usage.output_tokens;
         this.usage.cached_input_tokens += msg.usage.cache_read_input_tokens ?? 0;
-        this.completedText = [this.completedText, msg.result].filter(Boolean).join('\n\n');
-        this.emit({ type: 'text.completed', text: this.completedText });
+        // Keep narration between tool calls; add the result only if it was never delivered.
+        const final = msg.result.trim();
+        if (final && !this.text.slice(this.turnStart).trimEnd().endsWith(final))
+          this.emitText(msg.result, `result:${this.turns}`);
+        this.turnStart = this.text.length;
+        this.emit({ type: 'text.completed', text: this.text });
         if (this.hasLiveBackgroundTasks)
           this.emit({
             type: 'progress.updated',

@@ -77,17 +77,17 @@ test('streamed blocks are not replayed; nested text is excluded and tool failure
       .filter((e) => e.type === 'text.delta')
       .map((e) => e.text)
       .join(''),
-    'Hello',
+    'Hello\n\nDone',
   );
   assert.ok(
     events.some(
       (e) => e.type === 'tool.completed' && e.call_id === 't1' && e.tool === 'Bash' && !e.success,
     ),
   );
-  assert.ok(events.some((e) => e.type === 'text.completed' && e.text === 'Done'));
+  assert.ok(events.some((e) => e.type === 'text.completed' && e.text === 'Hello\n\nDone'));
 });
 
-test('passes explicit session, cwd, model and permissions; final text replaces progress', async () => {
+test('passes explicit session, cwd, model and permissions; narration is kept before the result', async () => {
   let closed = false;
   const adapter = new ClaudeAdapter(
     fakeQuery(
@@ -125,7 +125,7 @@ test('passes explicit session, cwd, model and permissions; final text replaces p
     reasoning: 'extra-high',
     permissive: true,
   });
-  assert.equal(result.fullText, 'Done');
+  assert.equal(result.fullText, 'Working\n\nDone');
   assert.equal(result.exitCode, 0);
   assert.ok(closed);
 });
@@ -429,4 +429,122 @@ test('a stream left open after a final result is closed after the settle period'
   assert.equal(result.fullText, 'Done');
   assert.ok(!result.events.some((e) => e.type === 'error'));
   assert.equal(result.events.filter((e) => e.type === 'session.completed').length, 1);
+});
+
+const streamText = (mapper: ClaudeEventMapper, id: string, index: number, text: string) => {
+  const accept = (event: unknown) =>
+    mapper.accept(message({ type: 'stream_event', parent_tool_use_id: null, event }));
+  if (index === 0) accept({ type: 'message_start', message: { id } });
+  accept({ type: 'content_block_delta', index, delta: { type: 'text_delta', text } });
+};
+const frame = (id: string, block: unknown) =>
+  message({ type: 'assistant', parent_tool_use_id: null, message: { id, content: [block] } });
+const textOf = (events: CLIEvent[]) =>
+  events.flatMap((e) => (e.type === 'text.delta' ? [e.text] : [])).join('');
+
+test('narration between tool calls stays in the reply and the result is not duplicated', () => {
+  const events: CLIEvent[] = [];
+  const mapper = new ClaudeEventMapper((e) => events.push(e));
+  streamText(mapper, 'm1', 0, 'Checking logs.');
+  mapper.accept(frame('m1', { type: 'text', text: 'Checking logs.' }));
+  mapper.accept(frame('m1', { type: 'tool_use', id: 't1', name: 'Bash', input: {} }));
+  streamText(mapper, 'm2', 0, 'Root cause');
+  streamText(mapper, 'm2', 0, ' found.');
+  mapper.accept(frame('m2', { type: 'text', text: 'Root cause found.' }));
+  mapper.accept(message({ ...success(), result: 'Root cause found.' }));
+  const expected = 'Checking logs.\n\nRoot cause found.';
+  assert.equal(textOf(events), expected);
+  const completed = events.find((e) => e.type === 'text.completed');
+  assert.equal(completed?.type === 'text.completed' && completed.text, expected);
+});
+
+test('single-block frames of a streamed message are not replayed; unstreamed messages are', () => {
+  const events: CLIEvent[] = [];
+  const mapper = new ClaudeEventMapper((e) => events.push(e));
+  // Streamed: thinking at index 0, text at index 1; frames each carry one block at index 0.
+  mapper.accept(
+    message({
+      type: 'stream_event',
+      parent_tool_use_id: null,
+      event: { type: 'message_start', message: { id: 'm1' } },
+    }),
+  );
+  mapper.accept(
+    message({
+      type: 'stream_event',
+      parent_tool_use_id: null,
+      event: {
+        type: 'content_block_delta',
+        index: 0,
+        delta: { type: 'thinking_delta', thinking: 'plan' },
+      },
+    }),
+  );
+  streamText(mapper, 'm1', 1, 'First.');
+  mapper.accept(frame('m1', { type: 'thinking', thinking: 'plan' }));
+  mapper.accept(frame('m1', { type: 'text', text: 'First.' }));
+  // Non-streaming fallback: no stream events, so the frames carry the only copy.
+  mapper.accept(frame('m2', { type: 'thinking', thinking: '' }));
+  mapper.accept(frame('m2', { type: 'text', text: 'Second.' }));
+  assert.equal(textOf(events), 'First.\n\nSecond.');
+  assert.equal(events.filter((e) => e.type === 'thinking.delta').length, 1);
+});
+
+test('requests summarized thinking unless thinking is disabled', async () => {
+  const seen: Options['thinking'][] = [];
+  const adapter = new ClaudeAdapter(
+    fakeQuery(async function* (options) {
+      seen.push(options.thinking);
+      yield success();
+    }),
+  );
+  await adapter.runDirect(params);
+  await adapter.runDirect({ ...params, thinking: true });
+  await adapter.runDirect({ ...params, thinking: false });
+  assert.deepEqual(seen, [
+    { type: 'adaptive', display: 'summarized' },
+    { type: 'adaptive', display: 'summarized' },
+    { type: 'disabled' },
+  ]);
+});
+
+test('retries, compaction, subagent progress and denials surface as progress', () => {
+  const events: CLIEvent[] = [];
+  const mapper = new ClaudeEventMapper((e) => events.push(e));
+  const system = (value: Record<string, unknown>) =>
+    mapper.accept(message({ type: 'system', ...value }));
+  system({ subtype: 'status', status: 'requesting', permissionMode: 'auto' });
+  system({ subtype: 'status', status: 'requesting', permissionMode: 'auto' });
+  system({
+    subtype: 'api_retry',
+    attempt: 2,
+    max_retries: 10,
+    retry_delay_ms: 4000,
+    error_status: 529,
+    error: 'overloaded',
+  });
+  system({ subtype: 'status', status: 'compacting', permissionMode: 'auto' });
+  system({ subtype: 'compact_boundary', compact_metadata: { pre_tokens: 900, post_tokens: 90 } });
+  system({
+    subtype: 'task_progress',
+    task_id: 'a1',
+    description: 'Search logs',
+    usage: { total_tokens: 1, tool_uses: 3, duration_ms: 1 },
+    last_tool_name: 'Grep',
+  });
+  system({
+    subtype: 'permission_denied',
+    tool_name: 'Bash',
+    tool_use_id: 't1',
+    message: 'denied by classifier',
+  });
+  const progress = events.flatMap((e) => (e.type === 'progress.updated' ? [e.summary] : []));
+  assert.deepEqual(progress, [
+    'Claude automatic permission review is active',
+    'API retry 2/10: overloaded (529), next attempt in 4s',
+    'Compacting context',
+    'Context compacted: 900 → 90 tokens',
+    'Subagent Search logs: 3 tool call(s), last Grep',
+    'Permission denied: Bash',
+  ]);
 });

@@ -158,7 +158,7 @@ export function DMPage() {
       </div>
       {profileAgent && (
         <ResponsiveSidePanel onClose={closeSidePanel}>
-          <AgentProfilePanel agent={profileAgent} />
+          <AgentProfilePanel agent={profileAgent} channelId={channelId} />
         </ResponsiveSidePanel>
       )}
     </div>

@@ -47,13 +47,16 @@ import { InlineEdit } from './InlineEdit';
 
 interface Props {
   agent: Agent;
+  /** 不在 /channel/:channelId 路由下时（如 DM）由页面传入实际使用的 channel。 */
+  channelId?: string;
 }
 
 type TabKey = 'profile' | 'activity' | 'feedback';
 
-export function AgentProfilePanel({ agent }: Props) {
+export function AgentProfilePanel({ agent, channelId: channelIdProp }: Props) {
   const [params, setParams] = useSearchParams();
-  const { channelId } = useParams<{ channelId: string }>();
+  const routeParams = useParams<{ channelId: string }>();
+  const channelId = channelIdProp ?? routeParams.channelId;
   const navigate = useNavigate();
   const tab = (params.get('agentTab') ?? 'profile') as TabKey;
   const removeFromStore = useAgentsStore((s) => s.remove);
@@ -74,7 +77,24 @@ export function AgentProfilePanel({ agent }: Props) {
   const actionHandlers = {
     start: () => startAgent(agent.id),
     stop: () => stopAgent(agent.id),
-    restart: () => restartAgent(agent.id),
+    restart: async () => {
+      if (!channelId) {
+        alert('Open this agent from a channel or DM to restart its session there.');
+        return;
+      }
+      if (
+        !confirm(
+          `Restart "${agent.name}" in this channel? Its running tasks here will be stopped and the next message starts a new session. Other channels are not affected.`,
+        )
+      )
+        return;
+      try {
+        const r = await restartAgent(agent.id, channelId);
+        alert(`Restarted: stopped ${r.aborted} task(s), cleared ${r.sessions_cleared} session(s).`);
+      } catch (e) {
+        alert(`Restart failed: ${e instanceof Error ? e.message : String(e)}`);
+      }
+    },
     delete: async () => {
       if (!confirm(`Delete agent "${agent.name}"? This cannot be undone.`)) return;
       await deleteAgent(agent.id);

@@ -166,13 +166,17 @@ export const useMessagesStore = create<MessagesState>((set, get) => ({
       const next = new Map(s.activityByMessage);
       const arr = next.get(event.message_id) ?? [];
       const last = arr[arr.length - 1];
-      if (last?.event.type === 'thinking.delta' && event.event.type === 'thinking.delta') {
+      // Merge per-token deltas so long replies don't evict tool calls from the 200-event window.
+      if (
+        (last?.event.type === 'thinking.delta' && event.event.type === 'thinking.delta') ||
+        (last?.event.type === 'text.delta' && event.event.type === 'text.delta')
+      ) {
         const copy = [...arr];
         copy[copy.length - 1] = {
           ...last,
           ...event,
           event: {
-            type: 'thinking.delta',
+            ...last.event,
             text: last.event.text + event.event.text,
           },
         };
